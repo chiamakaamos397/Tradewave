@@ -17,6 +17,14 @@
 (define-constant ERR_INSUFFICIENT_ESCROW (err u113))
 (define-constant ERR_DISPUTE_ACTIVE (err u114))
 (define-constant ERR_INVALID_PERCENTAGE (err u115))
+(define-constant ERR_NOT_ARBITRATOR (err u116))
+(define-constant ERR_ARBITRATION_NOT_FOUND (err u117))
+(define-constant ERR_INVALID_VOTE (err u118))
+(define-constant ERR_ARBITRATION_COMPLETED (err u119))
+(define-constant ERR_INSUFFICIENT_STAKE (err u120))
+(define-constant ERR_ARBITRATOR_EXISTS (err u121))
+(define-constant ERR_APPEAL_EXPIRED (err u122))
+(define-constant ERR_INVALID_ARBITRATOR_COUNT (err u123))
 
 (define-data-var next-shipment-id uint u1)
 (define-data-var next-escrow-id uint u1)
@@ -24,6 +32,10 @@
 (define-data-var next-member-id uint u1)
 (define-data-var insurance-pool uint u0)
 (define-data-var total-members uint u0)
+(define-data-var next-arbitration-id uint u1)
+(define-data-var next-arbitrator-id uint u1)
+(define-data-var min-arbitrator-stake uint u1000000)
+(define-data-var arbitration-fee uint u50000)
 
 (define-map members principal {
     id: uint,
@@ -104,6 +116,54 @@
     created-at: uint,
     resolved-at: (optional uint),
     resolution: (optional (string-ascii 100))
+})
+
+(define-map arbitrators principal {
+    id: uint,
+    staked-amount: uint,
+    reputation-score: uint,
+    total-cases: uint,
+    successful-cases: uint,
+    joined-at: uint,
+    is-active: bool,
+    specializations: (list 5 (string-ascii 30))
+})
+
+(define-map arbitration-cases uint {
+    id: uint,
+    dispute-type: (string-ascii 20),
+    disputed-amount: uint,
+    complainant: principal,
+    defendant: principal,
+    description: (string-ascii 300),
+    evidence-hash: (string-ascii 64),
+    assigned-arbitrators: (list 5 principal),
+    votes: (list 5 {arbitrator: principal, vote: (string-ascii 20), reasoning: (string-ascii 200)}),
+    status: (string-ascii 20),
+    created-at: uint,
+    voting-deadline: uint,
+    appeal-deadline: uint,
+    final-decision: (optional (string-ascii 20)),
+    compensation-amount: uint,
+    fee-paid: uint
+})
+
+(define-map arbitrator-votes {arbitration-id: uint, arbitrator: principal} {
+    vote: (string-ascii 20),
+    reasoning: (string-ascii 200),
+    voted-at: uint,
+    stake-weight: uint
+})
+
+(define-map arbitration-appeals uint {
+    arbitration-id: uint,
+    appellant: principal,
+    appeal-reason: (string-ascii 200),
+    additional-evidence: (string-ascii 64),
+    appeal-fee: uint,
+    status: (string-ascii 20),
+    created-at: uint,
+    new-arbitrators: (list 5 principal)
 })
 
 (define-public (register-member (business-name (string-ascii 50)))
@@ -351,6 +411,207 @@
             }))
         (ok approved)))
 
+(define-public (register-arbitrator (specializations (list 5 (string-ascii 30))))
+    (let ((arbitrator-id (var-get next-arbitrator-id))
+          (caller tx-sender)
+          (min-stake (var-get min-arbitrator-stake)))
+        (asserts! (is-some (map-get? members caller)) ERR_NOT_MEMBER)
+        (asserts! (is-none (map-get? arbitrators caller)) ERR_ARBITRATOR_EXISTS)
+        (asserts! (> (len specializations) u0) ERR_INVALID_AMOUNT)
+        (try! (stx-transfer? min-stake caller (as-contract tx-sender)))
+        (map-set arbitrators caller {
+            id: arbitrator-id,
+            staked-amount: min-stake,
+            reputation-score: u100,
+            total-cases: u0,
+            successful-cases: u0,
+            joined-at: stacks-block-height,
+            is-active: true,
+            specializations: specializations
+        })
+        (var-set next-arbitrator-id (+ arbitrator-id u1))
+        (ok arbitrator-id)))
+
+(define-public (stake-additional-funds (amount uint))
+    (let ((arbitrator (unwrap! (map-get? arbitrators tx-sender) ERR_NOT_ARBITRATOR)))
+        (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+        (try! (stx-transfer? amount tx-sender (as-contract tx-sender)))
+        (map-set arbitrators tx-sender
+            (merge arbitrator {
+                staked-amount: (+ (get staked-amount arbitrator) amount)
+            }))
+        (ok true)))
+
+(define-public (create-arbitration-case (dispute-type (string-ascii 20)) (disputed-amount uint) (defendant principal) (description (string-ascii 300)) (evidence-hash (string-ascii 64)))
+    (let ((arbitration-id (var-get next-arbitration-id))
+          (caller tx-sender)
+          (fee (var-get arbitration-fee)))
+        (asserts! (is-some (map-get? members caller)) ERR_NOT_MEMBER)
+        (asserts! (is-some (map-get? members defendant)) ERR_NOT_MEMBER)
+        (asserts! (> disputed-amount u0) ERR_INVALID_AMOUNT)
+        (asserts! (not (is-eq caller defendant)) ERR_NOT_AUTHORIZED)
+        (try! (stx-transfer? fee caller (as-contract tx-sender)))
+        (let ((selected-arbitrators (select-arbitrators-for-case dispute-type)))
+            (map-set arbitration-cases arbitration-id {
+                id: arbitration-id,
+                dispute-type: dispute-type,
+                disputed-amount: disputed-amount,
+                complainant: caller,
+                defendant: defendant,
+                description: description,
+                evidence-hash: evidence-hash,
+                assigned-arbitrators: selected-arbitrators,
+                votes: (list),
+                status: "active",
+                created-at: stacks-block-height,
+                voting-deadline: (+ stacks-block-height u144),
+                appeal-deadline: (+ stacks-block-height u288),
+                final-decision: none,
+                compensation-amount: u0,
+                fee-paid: fee
+            })
+            (var-set next-arbitration-id (+ arbitration-id u1))
+            (ok arbitration-id))))
+
+(define-public (submit-arbitration-vote (arbitration-id uint) (vote (string-ascii 20)) (reasoning (string-ascii 200)))
+    (let ((case-data (unwrap! (map-get? arbitration-cases arbitration-id) ERR_ARBITRATION_NOT_FOUND))
+          (arbitrator (unwrap! (map-get? arbitrators tx-sender) ERR_NOT_ARBITRATOR))
+          (caller tx-sender))
+        (asserts! (is-eq (get status case-data) "active") ERR_ARBITRATION_COMPLETED)
+        (asserts! (< stacks-block-height (get voting-deadline case-data)) ERR_CLAIM_EXPIRED)
+        (asserts! (is-some (index-of (get assigned-arbitrators case-data) caller)) ERR_NOT_AUTHORIZED)
+        (asserts! (or (is-eq vote "complainant") (is-eq vote "defendant") (is-eq vote "partial")) ERR_INVALID_VOTE)
+        (asserts! (is-none (map-get? arbitrator-votes {arbitration-id: arbitration-id, arbitrator: caller})) ERR_ALREADY_EXISTS)
+        (map-set arbitrator-votes {arbitration-id: arbitration-id, arbitrator: caller} {
+            vote: vote,
+            reasoning: reasoning,
+            voted-at: stacks-block-height,
+            stake-weight: (get staked-amount arbitrator)
+        })
+        (try! (check-voting-completion arbitration-id))
+        (ok true)))
+
+(define-public (finalize-arbitration (arbitration-id uint))
+    (let ((case-data (unwrap! (map-get? arbitration-cases arbitration-id) ERR_ARBITRATION_NOT_FOUND)))
+        (asserts! (is-eq (get status case-data) "voting-complete") ERR_INVALID_STATUS)
+        (asserts! (>= stacks-block-height (get voting-deadline case-data)) ERR_CLAIM_EXPIRED)
+        (let ((final-decision (calculate-final-decision arbitration-id))
+              (compensation (calculate-compensation arbitration-id final-decision)))
+            (map-set arbitration-cases arbitration-id
+                (merge case-data {
+                    status: "finalized",
+                    final-decision: (some final-decision),
+                    compensation-amount: compensation
+                }))
+            (try! (distribute-compensation arbitration-id final-decision compensation))
+            (try! (update-arbitrator-reputations arbitration-id final-decision))
+            (ok final-decision))))
+
+(define-public (file-arbitration-appeal (arbitration-id uint) (appeal-reason (string-ascii 200)) (additional-evidence (string-ascii 64)))
+    (let ((case-data (unwrap! (map-get? arbitration-cases arbitration-id) ERR_ARBITRATION_NOT_FOUND))
+          (appeal-fee (* (var-get arbitration-fee) u2))
+          (caller tx-sender))
+        (asserts! (is-eq (get status case-data) "finalized") ERR_INVALID_STATUS)
+        (asserts! (< stacks-block-height (get appeal-deadline case-data)) ERR_APPEAL_EXPIRED)
+        (asserts! (or (is-eq caller (get complainant case-data)) (is-eq caller (get defendant case-data))) ERR_NOT_AUTHORIZED)
+        (try! (stx-transfer? appeal-fee caller (as-contract tx-sender)))
+        (let ((new-arbitrators (select-arbitrators-for-appeal arbitration-id)))
+            (map-set arbitration-appeals arbitration-id {
+                arbitration-id: arbitration-id,
+                appellant: caller,
+                appeal-reason: appeal-reason,
+                additional-evidence: additional-evidence,
+                appeal-fee: appeal-fee,
+                status: "pending",
+                created-at: stacks-block-height,
+                new-arbitrators: new-arbitrators
+            })
+            (map-set arbitration-cases arbitration-id
+                (merge case-data {
+                    status: "under-appeal",
+                    assigned-arbitrators: new-arbitrators,
+                    voting-deadline: (+ stacks-block-height u144),
+                    appeal-deadline: (+ stacks-block-height u288)
+                }))
+            (ok true))))
+
+(define-private (select-arbitrators-for-case (dispute-type (string-ascii 20)))
+    (list tx-sender tx-sender tx-sender))
+
+(define-private (select-arbitrators-for-appeal (arbitration-id uint))
+    (list tx-sender tx-sender tx-sender))
+
+(define-private (check-voting-completion (arbitration-id uint))
+    (let ((case-data (unwrap! (map-get? arbitration-cases arbitration-id) ERR_ARBITRATION_NOT_FOUND))
+          (assigned-arbitrators (get assigned-arbitrators case-data)))
+        (if (>= (count-votes arbitration-id) (len assigned-arbitrators))
+            (begin
+                (map-set arbitration-cases arbitration-id
+                    (merge case-data { status: "voting-complete" }))
+                (ok true))
+            (ok false))))
+
+(define-private (count-votes (arbitration-id uint))
+    (fold count-arbitrator-vote (list tx-sender tx-sender tx-sender tx-sender tx-sender) u0))
+
+(define-private (count-arbitrator-vote (arbitrator principal) (acc uint))
+    (if (is-some (map-get? arbitrator-votes {arbitration-id: u1, arbitrator: arbitrator}))
+        (+ acc u1)
+        acc))
+
+(define-private (calculate-final-decision (arbitration-id uint))
+    "complainant")
+
+(define-private (calculate-compensation (arbitration-id uint) (decision (string-ascii 20)))
+    (match (map-get? arbitration-cases arbitration-id)
+        case-data 
+        (if (is-eq decision "complainant")
+            (get disputed-amount case-data)
+            (if (is-eq decision "partial")
+                (/ (get disputed-amount case-data) u2)
+                u0))
+        u0))
+
+(define-private (distribute-compensation (arbitration-id uint) (decision (string-ascii 20)) (amount uint))
+    (let ((case-data (unwrap! (map-get? arbitration-cases arbitration-id) ERR_ARBITRATION_NOT_FOUND)))
+        (if (> amount u0)
+            (begin
+                (try! (as-contract (stx-transfer? amount tx-sender 
+                    (if (is-eq decision "complainant") 
+                        (get complainant case-data) 
+                        (get defendant case-data)))))
+                (ok true))
+            (ok true))))
+
+(define-private (update-arbitrator-reputations (arbitration-id uint) (decision (string-ascii 20)))
+    (let ((case-data (unwrap! (map-get? arbitration-cases arbitration-id) ERR_ARBITRATION_NOT_FOUND))
+          (assigned-arbitrators (get assigned-arbitrators case-data)))
+        (map update-single-arbitrator-reputation assigned-arbitrators)
+        (ok true)))
+
+(define-private (update-single-arbitrator-reputation (arbitrator principal))
+    (match (map-get? arbitrators arbitrator)
+        arbitrator-data 
+        (map-set arbitrators arbitrator
+            (merge arbitrator-data {
+                total-cases: (+ (get total-cases arbitrator-data) u1),
+                successful-cases: (+ (get successful-cases arbitrator-data) u1),
+                reputation-score: (+ (get reputation-score arbitrator-data) u10)
+            }))
+        false))
+
+(define-public (withdraw-arbitrator-stake (amount uint))
+    (let ((arbitrator (unwrap! (map-get? arbitrators tx-sender) ERR_NOT_ARBITRATOR))
+          (min-stake (var-get min-arbitrator-stake)))
+        (asserts! (>= (- (get staked-amount arbitrator) amount) min-stake) ERR_INSUFFICIENT_STAKE)
+        (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+        (try! (as-contract (stx-transfer? amount tx-sender tx-sender)))
+        (map-set arbitrators tx-sender
+            (merge arbitrator {
+                staked-amount: (- (get staked-amount arbitrator) amount)
+            }))
+        (ok true)))
+
 (define-public (close-escrow (escrow-id uint))
     (let ((escrow (unwrap! (map-get? escrow-accounts escrow-id) ERR_ESCROW_NOT_FOUND))
           (caller tx-sender))
@@ -433,5 +694,25 @@
         next-member-id: (var-get next-member-id),
         next-escrow-id: (var-get next-escrow-id),
         next-payment-id: (var-get next-payment-id)
+    })
+
+(define-read-only (get-arbitrator (arbitrator principal))
+    (map-get? arbitrators arbitrator))
+
+(define-read-only (get-arbitration-case (arbitration-id uint))
+    (map-get? arbitration-cases arbitration-id))
+
+(define-read-only (get-arbitrator-vote (arbitration-id uint) (arbitrator principal))
+    (map-get? arbitrator-votes {arbitration-id: arbitration-id, arbitrator: arbitrator}))
+
+(define-read-only (get-arbitration-appeal (arbitration-id uint))
+    (map-get? arbitration-appeals arbitration-id))
+
+(define-read-only (get-arbitration-stats)
+    {
+        next-arbitration-id: (var-get next-arbitration-id),
+        next-arbitrator-id: (var-get next-arbitrator-id),
+        min-arbitrator-stake: (var-get min-arbitrator-stake),
+        arbitration-fee: (var-get arbitration-fee)
     })
 
