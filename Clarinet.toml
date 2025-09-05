@@ -9,6 +9,14 @@ requirements = []
 path = 'contracts/Tradewave.clar'
 clarity_version = 3
 epoch = 3.1
+[contracts.TradeAnalytics]
+path = 'contracts/TradeAnalytics.clar'
+clarity_version = 3
+epoch = 3.1
+[contracts.supply-chain-finance]
+path = 'contracts/supply-chain-finance.clar'
+clarity_version = 3
+epoch = 3.1
 [repl.analysis]
 passes = ['check_checker']
 
